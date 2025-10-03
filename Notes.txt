@@ -1,0 +1,65 @@
+#!/bin/bash
+# monitor_apache_sockets.sh
+# Monitorea sockets de Apache, calcula porcentajes y genera alertas
+# Agrega descripción del significado de cada estado en relación a proxy_balancer y proxy_http
+
+LOGFILE="/var/log/apache_socket_monitor.log"
+DATE=$(date '+%Y-%m-%d %H:%M:%S')
+
+APACHE_PIDS=$(pgrep -x httpd || pgrep -x apache2)
+
+if [ -z "$APACHE_PIDS" ]; then
+  echo "$DATE - ❌ Apache no está corriendo" >> "$LOGFILE"
+  exit 1
+fi
+
+# Total de sockets en el sistema
+TOTAL_SOCKETS=$(ss -tan | wc -l)
+
+{
+  echo "[$DATE] ✅ Monitoreo de sockets de Apache (PIDs: $APACHE_PIDS)"
+  echo "------------------------------------------------------"
+  echo "🔹 Total de sockets en el sistema: $TOTAL_SOCKETS"
+  echo
+
+  for state in SYN-SENT ESTABLISHED CLOSE-WAIT TIME-WAIT; do
+    count=$(ss -pt state $state | grep -E "httpd|apache2" | wc -l)
+    if [ "$count" -gt 0 ]; then
+      if [ "$TOTAL_SOCKETS" -gt 0 ]; then
+        percent=$(( 100 * count / TOTAL_SOCKETS ))
+      else
+        percent=0
+      fi
+
+      # Definir nivel de alerta
+      if [ "$percent" -ge 50 ]; then
+        alert="🚨 CRÍTICO"
+      elif [ "$percent" -ge 30 ]; then
+        alert="⚠️ ADVERTENCIA"
+      else
+        alert="✅ OK"
+      fi
+
+      # Agregar descripción según el estado
+      case $state in
+        SYN-SENT)
+          desc="Esperando respuesta del backend → si persiste, indica backend caído o firewall (relacionado con proxy_http:error en fase de conexión)."
+          ;;
+        ESTABLISHED)
+          desc="Conexión abierta con backend → si se congela, indica backend lento o no responde datos (puede causar proxy_http:error por timeout de lectura)."
+          ;;
+        CLOSE-WAIT)
+          desc="El backend cerró la conexión, pero Apache no liberó el socket → puede acumularse y afectar recursos (proxy_http:error posterior)."
+          ;;
+        TIME-WAIT)
+          desc="Sockets cerrados esperando limpieza TCP → exceso puede saturar puertos efímeros. Usualmente consecuencia de muchas reconexiones fallidas (proxy_balancer y proxy_http combinados)."
+          ;;
+      esac
+
+      echo "  - $state: $count sockets ($percent% del total) → $alert"
+      echo "      ↳ $desc"
+    fi
+  done
+
+  echo
+} >> "$LOGFILE"
